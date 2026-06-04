@@ -21,7 +21,7 @@ SDL_Surface *window_surface, *textSurface;
 TTF_Font *font;
 
 void create_spectrum_window();
-void plot_spectrum(double *spectrum, int size);
+void plot_spectrum(double *spectrum, int size, double max_amplitude);
 
 int main() {
     int sockfd;
@@ -96,6 +96,19 @@ int main() {
                 in[i][0] *= 0.5 * (1 - cos(2 * M_PI * i / (FFT_SIZE - 1)));
                 in[i][1] *= 0.5 * (1 - cos(2 * M_PI * i / (FFT_SIZE - 1)));
             }
+
+            // Find amplitude
+            double ampl = 0;
+            for (int i = 0; i < FFT_SIZE; i++) {
+                if (in[i][0]>ampl)
+                    ampl=in[i][0];
+                if (-in[i][0]>ampl)
+                    ampl=-in[i][0];
+                if (in[i][1]>ampl)
+                    ampl=in[i][1]; 
+                if (-in[i][1]>ampl)
+                    ampl=-in[i][1]; 
+            }
         
             // Execute FFT
             fftw_execute(p);
@@ -108,7 +121,7 @@ int main() {
             }
 
             // Plot the spectrum
-            plot_spectrum(magnitude, FFT_SIZE);
+            plot_spectrum(magnitude, FFT_SIZE, ampl);
 
             
         }
@@ -223,7 +236,7 @@ void create_spectrum_window() {
 
 
 
-void plot_spectrum(double *spectrum, int size) {
+void plot_spectrum(double *spectrum, int size, double max_amplitude) {
  
     // Fill surface with black color for initial clean background
     SDL_FillRect(screen, NULL, SDL_MapRGB(screen->format, 0, 30, 0));
@@ -297,7 +310,7 @@ void plot_spectrum(double *spectrum, int size) {
     color = SDL_MapRGB(screen->format, 255, 100, 100); // Grid color
     SDL_Color textColor = {255, 255, 255, 255}; // White color
     SDL_Rect dstrect;
-    char leveltext[8];
+    char leveltext[8], ampltext[50];
 
     dstrect.x = 5;
 
@@ -320,6 +333,15 @@ void plot_spectrum(double *spectrum, int size) {
             ((Uint32*)screen->pixels)[y * screen->w + x] = color;
         } 
     } 
+
+    // Add amplitude
+
+    sprintf(ampltext,"Max val: %8.6f = %6.3f dBFS",max_amplitude, 20*log10(max_amplitude));
+    textSurface = TTF_RenderText_Solid(font, ampltext, textColor);
+    dstrect.x = 100;
+    dstrect.y = FONTSIZE+5;
+    SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+
     SDL_BlitSurface(screen, NULL, window_surface, NULL);
     SDL_UpdateWindowSurface(window);
 
