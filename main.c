@@ -2,8 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+//#include <getopt.h>
 #include <arpa/inet.h>
 #include <fftw3.h>
+
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <SDL2/SDL_image.h>
@@ -14,6 +16,8 @@
 #define FFT_BYTES FFT_SIZE * sizeof(int32_t) * 2
 #define MAX_BUFFER_SIZE FFT_BYTES + 16384
 #define FONTSIZE 15
+#define DYNAMIC 180 // in dB
+#define AVGNUM 50
 
 SDL_Surface *screen; 
 SDL_Window *window;
@@ -21,17 +25,35 @@ SDL_Surface *window_surface, *textSurface;
 TTF_Font *font;
 
 void create_spectrum_window();
-void plot_spectrum(double *spectrum, int size, double max_amplitude);
+void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflev, int dbdiv, double max_amplitude);
 
-int main() {
-    int sockfd;
-    struct sockaddr_in server_addr, client_addr;
-    socklen_t addr_len = sizeof(client_addr);
-    unsigned int buff_len = 0;
-    int recv_len = 0;
-    int32_t in_buffer[FFT_SIZE*2];  // Buffer to hold incoming data
-    fftw_complex *in, *out;
-    fftw_plan p;
+int main(int argc, char *argv[]) {
+  int opt;
+  int sockfd;
+  struct sockaddr_in server_addr, client_addr;
+  socklen_t addr_len = sizeof(client_addr);
+  unsigned int buff_len = 0;
+  int recv_len = 0;
+  int32_t in_buffer[FFT_SIZE*2];  // Buffer to hold incoming data
+  fftw_complex *in, *out;
+  fftw_plan p;
+  int ref_level = 0, dB_div = 10;
+  double sbuff[AVGNUM][FFT_SIZE];
+  double magnitude_dB[FFT_SIZE], magnitude_avg[FFT_SIZE], magnitude_avg_dB[FFT_SIZE];
+
+  for(int a=0;a<FFT_SIZE;a++)
+    magnitude_avg[a]=0;
+  
+  while ((opt = getopt(argc, argv, "r:d:")) != -1) {
+    switch (opt) {
+    case 'r':
+      ref_level = atoi(optarg);
+      break;
+    case 'd':
+      dB_div = atoi(optarg);
+      break;
+    }
+  }
 
     // Create a UDP socket
     if ((sockfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
@@ -62,9 +84,11 @@ int main() {
 
     printf("Listening for UDP packets on port %d...\n", PORT);
 
+    uint8_t anum = 0;
+    
     while (1) {
         uint8_t running = 1;
-
+	
         if (buff_len < FFT_BYTES) {
             recv_len = recvfrom(sockfd, (uint8_t*)in_buffer + buff_len, sizeof(in_buffer)-buff_len, 0, (struct sockaddr *)&client_addr, &addr_len);
             if (recv_len < 0) {
@@ -77,6 +101,11 @@ int main() {
         }
         else {
             buff_len=0;
+	    if (anum == AVGNUM-1)
+	      anum = 0;
+	    else
+	      anum++;
+	    
 //        // For demonstration, we just print out the first few samples
 //        int sample_count = recv_len / sizeof(float);
 //        printf("First %d samples received: ", sample_count);
@@ -114,14 +143,28 @@ int main() {
             fftw_execute(p);
 
             // Calculate magnitude in dB
-            double magnitude[FFT_SIZE];
+            
             for (size_t i = 0; i < FFT_SIZE; i++) {
                 double mag = sqrt(out[i][0] * out[i][0] + out[i][1] * out[i][1])/FFT_SIZE;
-                magnitude[i] = (mag > 0) ? 20 * log10(mag) : -150.0;  // Avoid log10(0)
+		//double mag_avg = 0;
+		
+		//sbuff[anum][i] = mag;
+		//for (int a=0; a<10; a++)  mag_avg += sbuff[a][i];
+		//mag_avg /= 10;
+		
+                magnitude_dB[i] = (mag > 0) ? 20 * log10(mag) : -200;  // Avoid log10(0)
+
+		//sbuff[anum][i] = mag;
+		//for (int a=0; a<AVGNUM; a++)  mag_avg += sbuff[a][i];
+		//mag_avg /= (float)AVGNUM;
+
+		magnitude_avg[i] += (mag - magnitude_avg[i])/32;
+
+		magnitude_avg_dB[i] = (magnitude_avg[i] > 0) ? 20 * log10(magnitude_avg[i]) : -200;  // Avoid log10(0)
             }
 
             // Plot the spectrum
-            plot_spectrum(magnitude, FFT_SIZE, ampl);
+            plot_spectrum(magnitude_dB, magnitude_avg_dB, FFT_SIZE, ref_level, dB_div, ampl);
 
             
         }
@@ -236,116 +279,139 @@ void create_spectrum_window() {
 
 
 
-void plot_spectrum(double *spectrum, int size, double max_amplitude) {
- 
-    // Fill surface with black color for initial clean background
-    SDL_FillRect(screen, NULL, SDL_MapRGB(screen->format, 0, 30, 0));
-//
-//    // Find the maximum magnitude in the spectrum for scaling
-//    double max_magnitude = -150.0; // Initialize to minimum expected dB
-//    for (int i = 0; i < size; i++) {
-//        if (spectrum[i] > max_magnitude) {
-//            max_magnitude = spectrum[i];
-//        }
-//    }
+void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflvl, int dbdiv, double max_amplitude) {
 
-    // Scaling factor to map dB to pixel height
-    //double scale_range = max_magnitude + 150;  // To map to a visible range
-    int dynamic = 150; // dB
-    double scaling_factor = 600.0 / dynamic; // Scale height to window's height  
+  Uint32 color;
+  
+  // Fill surface with black color for initial clean background
+  SDL_FillRect(screen, NULL, SDL_MapRGB(screen->format, 0, 30, 0));
 
-    int height_min[800], height_max[800];
-    for (int a = 0; a < 800; a++) {
-        height_min[a]=0;
-        height_max[a]=0;
+  // Scaling factor to map dB to pixel height
+  //double scale_range = max_magnitude + 150;  // To map to a visible range
+  int dynamic = 15*dbdiv; // dB
+  double scaling_factor = 600.0 / dynamic; // pix/dB - Scale height to window's height  
+  int height_min[800], height_max[800];  
+
+  // Draw spectrum
+
+  for (int a = 0; a < 800; a++) {
+    height_min[a]=0;
+    height_max[a]=0;
+  }
+
+  for (int i = 0; i < size; i++) {
+    // Normalize dB values to the height range
+    double normalized_height = (spectrum[i] - (reflvl-15*dbdiv)) * scaling_factor; // Shift by dynamic dB for visibility
+    int height = (int)normalized_height;
+    
+    int x = (i * 800.0) / size; // Map index to x-coordinate
+    
+    if (height < 0) height = 0;  // Ensure height doesn't drop below 0
+    if (height > 599) height = 599; // Limit height to window's height
+    
+    if (height > height_max[x]) height_max[x] = height;
+    if ((height_min[x] == 0) || (height < height_min[x])) height_min[x] = height;
+  }
+
+  color = SDL_MapRGB(screen->format, 150, 150, 255); // Spectrum color
+  
+  for (int x = 0; x < 800; x++) {
+    // Debug print lines
+    //printf("Index: %d, dB Value: %.2f, Height: %d\n", i, spectrum[i], height);
+    
+    // Draw the frequency bin on the surface
+    if (height_min[x] == height_max[x]) 
+      height_min[x] = 0;       
+    for(int y = 599 - height_max[x]; y < 599 - height_min[x]; y++) {
+      if (x >= 0 && x < 400) {  // Also ensure x is within bounds            
+	((Uint32*)screen->pixels)[y * screen->w + 400 + x] = color; // Set pixel color
+      }
+      else {
+	((Uint32*)screen->pixels)[y * screen->w + x - 400] = color; // Set pixel color
+      }                           
     }
+  }
 
-    for (int i = 0; i < size; i++) {
-        // Normalize dB values to the height range
-        double normalized_height = (spectrum[i] + dynamic) * scaling_factor; // Shift by dynamic dB for visibility
-        int height = (int)normalized_height;
+  // Draw average spectrum
 
-        int x = (i * 800.0) / size; // Map index to x-coordinate
+  for (int a = 0; a < 800; a++) {
+    height_min[a]=0;
+    height_max[a]=0;
+  }
 
-        if (height < 0) height = 0;  // Ensure height doesn't drop below 0
-        if (height > 599) height = 599; // Limit height to window's height
-
-        if (height > height_max[x]) height_max[x] = height;
-        if ((height_min[x] == 0) || (height < height_min[x])) height_min[x] = height;
+  for (int i = 0; i < size; i++) {
+    // Normalize dB values to the height range
+    double normalized_height = (spectrum_avg[i] - (reflvl-15*dbdiv)) * scaling_factor; // Shift by dynamic dB for visibility
+    int height = (int)normalized_height;
+    
+    int x = (i * 800.0) / size; // Map index to x-coordinate
+    
+    if (height < 0) height = 0;  // Ensure height doesn't drop below 0
+    if (height > 599) height = 599; // Limit height to window's height
+    
+    if (height > height_max[x]) height_max[x] = height;
+    if ((height_min[x] == 0) || (height < height_min[x])) height_min[x] = height;
+  }
+  
+  color = SDL_MapRGB(screen->format, 15, 150, 15); // Spectrum color
+  
+  for (int x = 0; x < 800; x++) {
+    // Debug print lines
+    //printf("Index: %d, dB Value: %.2f, Height: %d\n", i, spectrum[i], height);
+    
+    // Draw the frequency bin on the surface
+    if (height_min[x] == height_max[x]) 
+      height_min[x] = 0;       
+    for(int y = 599 - height_max[x]; y < 599 - height_min[x]; y++) {
+      if (x >= 0 && x < 400) {  // Also ensure x is within bounds            
+	((Uint32*)screen->pixels)[y * screen->w + 400 + x] = color; // Set pixel color
+      }
+      else {
+	((Uint32*)screen->pixels)[y * screen->w + x - 400] = color; // Set pixel color
+      }                           
     }
-
-    Uint32 color = SDL_MapRGB(screen->format, 150, 150, 255); // Spectrum color
-
-    for (int x = 0; x < 800; x++) {
-        // Debug print lines
-        //printf("Index: %d, dB Value: %.2f, Height: %d\n", i, spectrum[i], height);
-
-        // Draw the frequency bin on the surface
-        if (height_min[x] == height_max[x]) 
-            height_min[x] = 0;       
-        for(int y = 599 - height_max[x]; y < 599 - height_min[x]; y++) {
-            if (x >= 0 && x < 400) {  // Also ensure x is within bounds            
-                ((Uint32*)screen->pixels)[y * screen->w + 400 + x] = color; // Set pixel color
-            }
-            else {
-                ((Uint32*)screen->pixels)[y * screen->w + x - 400] = color; // Set pixel color
-            }                           
-        }
-
-//        for (int y = 600; y > 600 - height; y--) {
-//            if (y >= 0 && y < 600) {  // Ensure we're within bounds
-//                int x = (float)(i * 800) / size; // Map index to x-coordinate
-//                if (x >= 0 && x < 400) {  // Also ensure x is within bounds
-//                    Uint32 color = SDL_MapRGB(screen->format, 255, 255, 255); // White color
-//                    ((Uint32*)screen->pixels)[y * screen->w + 400 + x] = color; // Set pixel color
-//                }
-//                else {
-//                    Uint32 color = SDL_MapRGB(screen->format, 255, 255, 255); // White color
-//                    ((Uint32*)screen->pixels)[y * screen->w + x - 400] = color; // Set pixel color
-//                }
-//            }
-//        }
-    }
-
-    color = SDL_MapRGB(screen->format, 255, 100, 100); // Grid color
-    SDL_Color textColor = {255, 255, 255, 255}; // White color
-    SDL_Rect dstrect;
-    char leveltext[8], ampltext[50];
-
-    dstrect.x = 5;
-
-    // Draw grid:
-    for(int lvl = 1; lvl < dynamic/10; lvl++) {   // 10 dB grid
-        int y = lvl*600/(dynamic/10);
-        for(int x = 0; x < 800; x+=2) {
-            ((Uint32*)screen->pixels)[y * screen->w + x] = color;
-            } 
-        sprintf(leveltext,"%d dB", -10*lvl);
-        textSurface = TTF_RenderText_Solid(font, leveltext, textColor);
-        if (!textSurface) {
-            printf("Text surface could not be created! TTF_Error: %s\n", TTF_GetError());
-        }
-        dstrect.y = y-FONTSIZE-1;
-        SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+  }
+  
+  color = SDL_MapRGB(screen->format, 255, 100, 100); // Grid color
+  SDL_Color textColor = {255, 255, 255, 255}; // White color
+  SDL_Rect dstrect;
+  char leveltext[8], ampltext[50];
+  
+  dstrect.x = 5;
+  
+  // Draw grid:
+  //for(int lvl = 1; lvl < dynamic/10; lvl++) {   // 10 dB grid
+  for(int lvl = 1; lvl < 15; lvl++) {   // 15 grid levels
+    int y = lvl*600/15;
+    for(int x = 0; x < 800; x+=2) {
+      ((Uint32*)screen->pixels)[y * screen->w + x] = color;
     } 
-    for(int x = 800/10; x < 800; x+=800/10) {
-        for(int y = 0; y < 600; y+=2) {
-            ((Uint32*)screen->pixels)[y * screen->w + x] = color;
-        } 
-    } 
-
-    // Add amplitude
-
-    sprintf(ampltext,"Max val: %8.6f = %6.3f dBFS",max_amplitude, 20*log10(max_amplitude));
-    textSurface = TTF_RenderText_Solid(font, ampltext, textColor);
-    dstrect.x = 100;
-    dstrect.y = FONTSIZE+5;
+    sprintf(leveltext,"%d dB", (int)(reflvl-dbdiv*lvl));
+    textSurface = TTF_RenderText_Solid(font, leveltext, textColor);
+    if (!textSurface) {
+      printf("Text surface could not be created! TTF_Error: %s\n", TTF_GetError());
+    }
+    dstrect.y = y-FONTSIZE-1;
     SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+  } 
+  for(int x = 800/10; x < 800; x+=800/10) {
+    for(int y = 0; y < 600; y+=2) {
+      ((Uint32*)screen->pixels)[y * screen->w + x] = color;
+    } 
+  } 
 
-    SDL_BlitSurface(screen, NULL, window_surface, NULL);
-    SDL_UpdateWindowSurface(window);
-
-    SDL_Delay(5);  // Display for 5 seconds
+  // Add amplitude
+  
+  sprintf(ampltext,"Max val: %8.6f = %6.3f dBFS",max_amplitude, 20*log10(max_amplitude));
+  textSurface = TTF_RenderText_Solid(font, ampltext, textColor);
+  dstrect.x = 100;
+  dstrect.y = FONTSIZE+5;
+  SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+  
+  SDL_BlitSurface(screen, NULL, window_surface, NULL);
+  SDL_UpdateWindowSurface(window);
+  
+  SDL_Delay(5);  // Display for 5 seconds
     
 //    SDL_Event PingStop;
 //    while (SDL_PollEvent(&PingStop)) {} 
