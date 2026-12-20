@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
 //#include <getopt.h>
 #include <arpa/inet.h>
 #include <fftw3.h>
@@ -19,13 +20,36 @@
 #define DYNAMIC 180 // in dB
 #define AVGNUM 50
 
+// Marker modes
+#define MKR_OFF   0
+#define MKR_PEAK  1
+#define MKR_MOUSE 2
+#define MKR_PEAK_AVG  3
+#define MKR_MOUSE_AVG 4
+#define MKR_NUM   5  // Number of marker modes
+
+// Marker state shared between the event loop and the plotting
+typedef struct {
+  int mode;        // MKR_OFF, MKR_PEAK, ...
+  int mouse_x;     // Last mouse x position over the window, -1 = not yet hovered
+  int idx;         // Bin of the active marker in the last plot, -1 = none (set by plot_spectrum)
+  double lvl;      // Level of the active marker in the last plot, dB (set by plot_spectrum)
+  int ref_idx;     // Bin of the fixed reference marker, -1 = no reference
+  double ref_lvl;  // Level of the reference marker when it was fixed, dB
+} markers_t;
+
 SDL_Surface *screen; 
 SDL_Window *window;
 SDL_Surface *window_surface, *textSurface;
 TTF_Font *font;
 
 void create_spectrum_window();
-void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflev, int dbdiv, double max_amplitude);
+void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflev, int dbdiv, double max_amplitude, double fs, markers_t *mkr);
+void format_freq(char *buf, size_t len, double freq, int digits);
+int bin_to_signed(int idx, int size);
+void bin_freq_text(char *buf, size_t len, int bin, int size, double fs);
+void draw_marker(int idx, double level, int size, int reflvl, int dbdiv, Uint32 color);
+void draw_text(const char *text, int x, int y, SDL_Color color);
 
 int main(int argc, char *argv[]) {
   int opt;
@@ -38,19 +62,27 @@ int main(int argc, char *argv[]) {
   fftw_complex *in, *out;
   fftw_plan p;
   int ref_level = 0, dB_div = 10;
-  double sbuff[AVGNUM][FFT_SIZE];
+  double samp_freq = 0;  // Hz, 0 = unknown (labels shown relative to fs)
+  markers_t mkr = { .mode = MKR_OFF, .mouse_x = -1, .idx = -1, .ref_idx = -1 };
+  //double sbuff[AVGNUM][FFT_SIZE];
   double magnitude_dB[FFT_SIZE], magnitude_avg[FFT_SIZE], magnitude_avg_dB[FFT_SIZE];
 
   for(int a=0;a<FFT_SIZE;a++)
     magnitude_avg[a]=0;
   
-  while ((opt = getopt(argc, argv, "r:d:")) != -1) {
+  while ((opt = getopt(argc, argv, "r:d:s:m")) != -1) {
     switch (opt) {
     case 'r':
       ref_level = atoi(optarg);
       break;
     case 'd':
       dB_div = atoi(optarg);
+      break;
+    case 's':
+      samp_freq = atof(optarg);
+      break;
+    case 'm':
+      mkr.mode = MKR_PEAK;
       break;
     }
   }
@@ -90,14 +122,25 @@ int main(int argc, char *argv[]) {
         uint8_t running = 1;
 	
         if (buff_len < FFT_BYTES) {
-            recv_len = recvfrom(sockfd, (uint8_t*)in_buffer + buff_len, sizeof(in_buffer)-buff_len, 0, (struct sockaddr *)&client_addr, &addr_len);
-            if (recv_len < 0) {
-                perror("Receive failed");
+            struct pollfd pfd = { .fd = sockfd, .events = POLLIN };
+            int ready = poll(&pfd, 1, 50);   // wait at most 50 ms for data
+
+            if (ready < 0) {
+                perror("poll failed");
                 break;
             }
+            if (ready > 0) {
+                addr_len = sizeof(client_addr);
+                recv_len = recvfrom(sockfd, (uint8_t*)in_buffer + buff_len, sizeof(in_buffer)-buff_len, 0, (struct sockaddr *)&client_addr, &addr_len);
+                if (recv_len < 0) {
+                    perror("Receive failed");
+                    break;
+                }
 
-            printf("Received %d bytes\n", recv_len);
-            buff_len += recv_len;
+                //printf("Received %d bytes\n", recv_len);
+                buff_len += recv_len;
+            }
+            // ready == 0: timeout, fall through to SDL event handling
         }
         else {
             buff_len=0;
@@ -158,13 +201,13 @@ int main(int argc, char *argv[]) {
 		//for (int a=0; a<AVGNUM; a++)  mag_avg += sbuff[a][i];
 		//mag_avg /= (float)AVGNUM;
 
-		magnitude_avg[i] += (mag - magnitude_avg[i])/32;
+		magnitude_avg[i] += (mag - magnitude_avg[i])/16;
 
 		magnitude_avg_dB[i] = (magnitude_avg[i] > 0) ? 20 * log10(magnitude_avg[i]) : -200;  // Avoid log10(0)
             }
 
             // Plot the spectrum
-            plot_spectrum(magnitude_dB, magnitude_avg_dB, FFT_SIZE, ref_level, dB_div, ampl);
+            plot_spectrum(magnitude_dB, magnitude_avg_dB, FFT_SIZE, ref_level, dB_div, ampl, samp_freq, &mkr);
 
             
         }
@@ -182,6 +225,23 @@ int main(int argc, char *argv[]) {
                     else
                         printf("Cannot save spectrum.png\n");
                }
+                else if (event.key.keysym.sym == SDLK_m) {
+                    mkr.mode = (mkr.mode + 1) % MKR_NUM;  // Cycle: off -> peak -> mouse -> peak avg -> mouse avg -> off
+                    if (mkr.mode == MKR_OFF)
+                        mkr.idx = -1;
+               }
+                else if (event.key.keysym.sym == SDLK_f) {
+                    // Fix the active marker as reference, or release the reference
+                    if (mkr.ref_idx >= 0)
+                        mkr.ref_idx = -1;
+                    else if (mkr.mode != MKR_OFF && mkr.idx >= 0) {
+                        mkr.ref_idx = mkr.idx;
+                        mkr.ref_lvl = mkr.lvl;
+                    }
+               }
+            }
+            else if (event.type == SDL_MOUSEMOTION) {
+                mkr.mouse_x = event.motion.x;
             }
         }
         if (running == 0)
@@ -279,7 +339,7 @@ void create_spectrum_window() {
 
 
 
-void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflvl, int dbdiv, double max_amplitude) {
+void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflvl, int dbdiv, double max_amplitude, double fs, markers_t *mkr) {
 
   Uint32 color;
   
@@ -375,7 +435,7 @@ void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflvl,
   color = SDL_MapRGB(screen->format, 255, 100, 100); // Grid color
   SDL_Color textColor = {255, 255, 255, 255}; // White color
   SDL_Rect dstrect;
-  char leveltext[8], ampltext[50];
+  char leveltext[8], ampltext[50], freqtext[20];
   
   dstrect.x = 5;
   
@@ -393,11 +453,29 @@ void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflvl,
     }
     dstrect.y = y-FONTSIZE-1;
     SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+    SDL_FreeSurface(textSurface);
+    textSurface = NULL;
   } 
   for(int x = 800/10; x < 800; x+=800/10) {
     for(int y = 0; y < 600; y+=2) {
       ((Uint32*)screen->pixels)[y * screen->w + x] = color;
     } 
+    // Frequency label: fs/10 per division, 0 Hz in the middle
+    int div = (x - 400) / (800/10);
+    double freq = div * fs / 10.0;
+    if (fs <= 0)
+      sprintf(freqtext, "%.1ffs", div / 10.0);
+    else
+      format_freq(freqtext, sizeof(freqtext), freq, 4);
+    textSurface = TTF_RenderText_Solid(font, freqtext, textColor);
+    if (!textSurface) {
+      printf("Text surface could not be created! TTF_Error: %s\n", TTF_GetError());
+    }
+    dstrect.x = x + 2;
+    dstrect.y = 600 - FONTSIZE - 3;
+    SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+    SDL_FreeSurface(textSurface);
+    textSurface = NULL;
   } 
 
   // Add amplitude
@@ -407,6 +485,67 @@ void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflvl,
   dstrect.x = 100;
   dstrect.y = FONTSIZE+5;
   SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+  SDL_FreeSurface(textSurface);
+  textSurface = NULL;
+
+  // Marker: peak search or mouse tracking, on the main or the average trace
+
+  int marker = mkr->mode;
+  int avg_mkr = (marker == MKR_PEAK_AVG || marker == MKR_MOUSE_AVG);
+  int peak_mkr = (marker == MKR_PEAK || marker == MKR_PEAK_AVG);
+  double *trace = avg_mkr ? spectrum_avg : spectrum;
+  int mouse_x = mkr->mouse_x;
+
+  int peak = -1;
+  if (peak_mkr) {
+    peak = 0;
+    for (int i = 1; i < size; i++)
+      if (trace[i] > trace[peak])
+        peak = i;
+  }
+  else if ((marker == MKR_MOUSE || marker == MKR_MOUSE_AVG) && mouse_x >= 0 && mouse_x < 800) {
+    // Map screen x back to the bins drawn in that pixel column (left half = negative
+    // frequencies) and take the highest of them, i.e. the top of the drawn trace
+    int xi = (mouse_x < 400) ? mouse_x + 400 : mouse_x - 400;
+    int first = (xi * size + 799) / 800;          // smallest i with (i*800)/size == xi
+    int last  = ((xi + 1) * size + 799) / 800;    // first bin of the next column
+    if (last > size) last = size;
+    peak = first;
+    for (int i = first + 1; i < last; i++)
+      if (trace[i] > trace[peak])
+        peak = i;
+  }
+
+  // Report the active marker back, so it can be fixed as reference
+  mkr->idx = peak;
+  mkr->lvl = (peak >= 0) ? trace[peak] : 0;
+
+  char mkrtext[80], mfreq[20];
+  SDL_Color mkrColor = {255, 255, 0, 255};
+  SDL_Color refColor = {0, 255, 255, 255};
+  int ref = (mkr->ref_idx >= 0);
+
+  // Fixed reference marker (frozen frequency and level)
+  if (ref) {
+    draw_marker(mkr->ref_idx, mkr->ref_lvl, size, reflvl, dbdiv, SDL_MapRGB(screen->format, 0, 255, 255));
+    bin_freq_text(mfreq, sizeof(mfreq), bin_to_signed(mkr->ref_idx, size), size, fs);
+    sprintf(mkrtext, "Ref mkr: %s  %.2f dB", mfreq, mkr->ref_lvl);
+    draw_text(mkrtext, 100, 3*FONTSIZE+15, refColor);
+  }
+
+  if (peak >= 0) {
+    draw_marker(peak, trace[peak], size, reflvl, dbdiv, SDL_MapRGB(screen->format, 255, 255, 0));
+    bin_freq_text(mfreq, sizeof(mfreq), bin_to_signed(peak, size), size, fs);
+    sprintf(mkrtext, "%s mkr%s: %s  %.2f dB", peak_mkr ? "Peak" : "Mouse", avg_mkr ? " (avg)" : "", mfreq, trace[peak]);
+    draw_text(mkrtext, 100, 2*FONTSIZE+10, mkrColor);
+
+    // Delta from the reference marker to the active marker
+    if (ref) {
+      bin_freq_text(mfreq, sizeof(mfreq), bin_to_signed(peak, size) - bin_to_signed(mkr->ref_idx, size), size, fs);
+      sprintf(mkrtext, "Delta:   %s  %+.2f dB", mfreq, trace[peak] - mkr->ref_lvl);
+      draw_text(mkrtext, 100, 4*FONTSIZE+20, mkrColor);
+    }
+  }
   
   SDL_BlitSurface(screen, NULL, window_surface, NULL);
   SDL_UpdateWindowSurface(window);
@@ -418,3 +557,63 @@ void plot_spectrum(double *spectrum, double *spectrum_avg, int size, int reflvl,
 
 }
 
+
+
+// Format a frequency in Hz with automatic Hz/kHz/MHz unit and given significant digits
+void format_freq(char *buf, size_t len, double freq, int digits) {
+  if (fabs(freq) >= 1e6)
+    snprintf(buf, len, "%.*gMHz", digits, freq / 1e6);
+  else if (fabs(freq) >= 1e3)
+    snprintf(buf, len, "%.*gkHz", digits, freq / 1e3);
+  else
+    snprintf(buf, len, "%.*gHz", digits, freq);
+}
+
+// FFT bin index to signed bin number: bins 0..size/2-1 are positive, size/2..size-1 negative
+int bin_to_signed(int idx, int size) {
+  return (idx < size/2) ? idx : idx - size;
+}
+
+// Frequency text for a signed bin number (or bin difference); relative to fs if fs is unknown
+void bin_freq_text(char *buf, size_t len, int bin, int size, double fs) {
+  if (fs <= 0)
+    snprintf(buf, len, "%.5ffs", bin / (double)size);
+  else
+    format_freq(buf, len, bin * fs / size, 7);
+}
+
+// Draw a marker triangle pointing at bin idx with the given level (dB).
+// Drawn above the point, or below it if too close to the top.
+void draw_marker(int idx, double level, int size, int reflvl, int dbdiv, Uint32 color) {
+  double scaling_factor = 600.0 / (15*dbdiv);
+
+  // Screen position, same mapping as the spectrum drawing
+  int xi = (idx * 800.0) / size;
+  int sx = (xi < 400) ? 400 + xi : xi - 400;
+  int height = (int)((level - (reflvl-15*dbdiv)) * scaling_factor);
+  if (height < 0) height = 0;
+  if (height > 599) height = 599;
+  int sy = 599 - height;
+
+  int dir = (sy < 12) ? 1 : -1;
+  for (int r = 0; r < 9; r++) {
+    int y = sy + dir * (2 + r);
+    if (y < 0 || y > 599) continue;
+    for (int x = sx - r/2; x <= sx + r/2; x++)
+      if (x >= 0 && x < 800)
+        ((Uint32*)screen->pixels)[y * screen->w + x] = color;
+  }
+}
+
+// Render a line of text onto the screen surface
+void draw_text(const char *text, int x, int y, SDL_Color color) {
+  SDL_Rect dstrect = { x, y, 0, 0 };
+  textSurface = TTF_RenderText_Solid(font, text, color);
+  if (!textSurface) {
+    printf("Text surface could not be created! TTF_Error: %s\n", TTF_GetError());
+    return;
+  }
+  SDL_BlitSurface(textSurface, NULL, screen, &dstrect);
+  SDL_FreeSurface(textSurface);
+  textSurface = NULL;
+}
